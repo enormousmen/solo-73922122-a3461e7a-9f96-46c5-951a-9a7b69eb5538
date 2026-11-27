@@ -6,6 +6,11 @@ Endpoints (see README for the full walkthrough):
 * ``POST /neighbors/{name}/advertise`` and ``/end-of-rib`` (current session only)
 * ``PUT  /next-hops/{next_hop}``
 * ``GET  /route?destination=...``
+
+Session ids are allocated by a durable store (``SESSION_STATE_FILE``,
+default ``data/session-state.json``) so a restart on the same data volume
+never re-issues an id a neighbor has already used.  If the stored state
+cannot be trusted or no new id can be persisted, startup aborts.
 """
 
 from __future__ import annotations
@@ -20,7 +25,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import __version__
-from .routing import RoutingTable, DrillError, parse_ipv4
+from .routing import DEFAULT_NEIGHBORS, RoutingTable, DrillError, parse_ipv4
+from .sessions import SessionAllocationError, SessionStore
 
 NeighborName = Literal["primary", "backup"]
 
@@ -40,7 +46,10 @@ class NextHopRequest(BaseModel):
 
 
 def create_app(table: RoutingTable | None = None, *, sweeper: bool = True) -> FastAPI:
-    routing = table or RoutingTable(stale_seconds=_stale_seconds_from_env())
+    routing = table or RoutingTable(
+        stale_seconds=_stale_seconds_from_env(),
+        session_store=_session_store_from_env(),
+    )
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -70,6 +79,17 @@ def create_app(table: RoutingTable | None = None, *, sweeper: bool = True) -> Fa
     async def drill_error_handler(request: Request, exc: DrillError) -> JSONResponse:
         return JSONResponse(
             status_code=exc.status_code,
+            content={"detail": str(exc), "error": type(exc).__name__},
+        )
+
+    @app.exception_handler(SessionAllocationError)
+    async def allocation_error_handler(
+        request: Request, exc: SessionAllocationError
+    ) -> JSONResponse:
+        # No new session id could be issued: the request fails, but the
+        # current session and drill data keep their original behaviour.
+        return JSONResponse(
+            status_code=500,
             content={"detail": str(exc), "error": type(exc).__name__},
         )
 
@@ -148,6 +168,18 @@ def _stale_seconds_from_env() -> float:
     if value <= 0:
         raise RuntimeError("STALE_SECONDS must be positive")
     return value
+
+
+def _session_store_from_env() -> SessionStore:
+    """Open the durable session-id store.
+
+    Raises ``SessionStoreError`` if the existing state cannot be trusted
+    and ``SessionAllocationError`` if the first ids cannot be persisted —
+    either way the service must not start.
+    """
+    raw = os.getenv("SESSION_STATE_FILE")
+    path = raw if raw else os.path.join("data", "session-state.json")
+    return SessionStore.load(path, DEFAULT_NEIGHBORS)
 
 
 async def _sweep(table: RoutingTable, interval: float = 0.2) -> None:

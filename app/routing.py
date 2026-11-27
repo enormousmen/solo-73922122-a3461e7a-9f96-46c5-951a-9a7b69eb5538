@@ -5,7 +5,11 @@ Model
 Two neighbors ("primary" and "backup") advertise IPv4 prefixes with a
 next hop.  A neighbor has a *session id* which changes every time it
 reconnects; only advertisements and end-of-RIB markers carrying the
-current session id are accepted.
+current session id are accepted.  Session ids come from a
+``SessionStore`` (see ``app.sessions``): with the durable store used by
+the service, an id is never re-issued — even after a restart or
+container rebuild on the same data volume — so late messages from a
+previous run cannot affect the new round.
 
 When a neighbor disconnects its confirmed routes become *stale* and are
 retained for at most ``STALE_SECONDS`` (5 s by default).  A stale route
@@ -26,6 +30,8 @@ import time
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network, ip_address, ip_network
 from typing import Callable, Iterable
+
+from .sessions import SessionStore
 
 PRIMARY = "primary"
 BACKUP = "backup"
@@ -163,6 +169,7 @@ class RoutingTable:
         stale_seconds: float = STALE_SECONDS,
         now: Callable[[], float] = time.monotonic,
         neighbors: Iterable[str] = DEFAULT_NEIGHBORS,
+        session_store: SessionStore | None = None,
     ) -> None:
         if stale_seconds <= 0:
             raise ValueError("stale_seconds must be positive")
@@ -172,7 +179,15 @@ class RoutingTable:
         self.stale_seconds = float(stale_seconds)
         self._now = now
         self._lock = threading.RLock()
-        self._neighbors: dict[str, Neighbor] = {name: Neighbor(name) for name in names}
+        self._session_store = session_store or SessionStore.in_memory(names)
+        # Each neighbor starts connected with a freshly issued session id.
+        # With a durable store this is where a restart picks up a never-used
+        # id; if no id can be issued the constructor raises and the service
+        # must not start.
+        self._neighbors: dict[str, Neighbor] = {}
+        for name in names:
+            session_id = self._session_store.allocate(name)
+            self._neighbors[name] = Neighbor(name=name, session_id=session_id)
         # Next hops are independently togglable; unknown ones default to up.
         self._next_hops: dict[IPv4Address, bool] = {}
 
@@ -301,7 +316,12 @@ class RoutingTable:
         return detail
 
     def reconnect(self, name: str) -> dict:
-        """Bring the session back up and issue a new session id."""
+        """Bring the session back up and issue a new session id.
+
+        If no new id can be issued (``SessionAllocationError``) the
+        neighbor stays disconnected and its stale routes keep their
+        original deadlines.
+        """
         with self._lock:
             self._purge(self._now())
             neighbor = self._neighbor(name)
@@ -309,8 +329,9 @@ class RoutingTable:
                 raise NeighborAlreadyConnected(
                     f"neighbor {name!r} is already connected (session {neighbor.session_id})"
                 )
+            new_session = self._session_store.allocate(name)
             neighbor.connected = True
-            neighbor.session_id += 1
+            neighbor.session_id = new_session
             return neighbor.as_dict()
 
     # -- BGP messages -------------------------------------------------------
@@ -453,11 +474,20 @@ class RoutingTable:
     # -- drill convenience --------------------------------------------------
 
     def reset(self) -> dict:
-        """Clear all routes / next-hop state and re-establish both sessions."""
+        """Clear all routes / next-hop state and re-establish both sessions.
+
+        New session ids are issued for both neighbors first; if any id
+        cannot be issued (``SessionAllocationError``) nothing is cleared
+        and the current sessions and drill data keep their original
+        behaviour.
+        """
         with self._lock:
-            for neighbor in self._neighbors.values():
+            new_sessions = {
+                name: self._session_store.allocate(name) for name in self._neighbors
+            }
+            for name, neighbor in self._neighbors.items():
                 neighbor.connected = True
-                neighbor.session_id += 1
+                neighbor.session_id = new_sessions[name]
                 neighbor.routes.clear()
             self._next_hops.clear()
             return {

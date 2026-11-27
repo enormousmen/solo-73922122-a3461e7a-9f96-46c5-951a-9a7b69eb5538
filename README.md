@@ -12,6 +12,21 @@ prefixes remain reachable while the primary neighbor is down.
   **new session id**; advertisements and end-of-RIB markers are accepted
   **only from the current session** of a connected neighbor. Old-session or
   disconnected-session messages get `409`.
+* **Session ids are never re-issued — even across restarts.** The last id
+  issued to each neighbor is persisted to a JSON state file
+  (`SESSION_STATE_FILE`, default `data/session-state.json`; in Compose it
+  lives on the named volume `drill-state`). At startup every neighbor gets a
+  fresh id (`last + 1`), so a late advertisement or end-of-RIB from before a
+  restart or container rebuild can no longer modify or clear the new round's
+  routes — it gets `409`. Ids stay plain JSON integers that any client can
+  read precisely, so they are capped at `2**53 - 1`
+  (`Number.MAX_SAFE_INTEGER`).
+  * If the state file cannot be read, parsed, or trusted, **startup aborts**
+    with an error (the service never falls back to re-issuing ids).
+  * If a new id cannot be issued at reconnect/`reset` time (id space
+    exhausted or state file not writable), the request fails with `500`
+    (`SessionAllocationError`) and the current session and drill data keep
+    their original behaviour.
 * When a neighbor disconnects its routes become **stale** and are retained for
   **at most 5 seconds** (`STALE_SECONDS`, default 5). A stale route expires on
   its own deadline.
@@ -35,9 +50,16 @@ prefixes remain reachable while the primary neighbor is down.
 docker compose up --build -d
 curl -s localhost:8000/health           # {"status":"ok",...}
 ./demo.sh                               # guided disconnect/reconnect walkthrough
+./demo-restart.sh                       # restart the service, watch old sessions get 409
 ```
 
 API docs: <http://localhost:8000/docs>. Stop with `docker compose down`.
+
+The compose service mounts a named volume (`drill-state`) at `/data` and
+stores the session-id state file there (`SESSION_STATE_FILE=/data/session-state.json`).
+Keep the volume and `docker compose restart`, `stop`/`start`, or
+`up --build --force-recreate` never re-issue a used session id.
+`docker compose down -v` deletes the volume and with it that guarantee.
 
 ## Run without Docker
 
@@ -47,6 +69,10 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 ./demo.sh
 python3 -m pytest
 ```
+
+Without Compose the state file defaults to `./data/session-state.json`
+(set `SESSION_STATE_FILE` to override). Restart uvicorn and the session
+ids keep climbing instead of restarting at 1.
 
 ## Endpoints
 
@@ -66,8 +92,53 @@ python3 -m pytest
 | POST | `/reset` | clear routes and next-hop state, reconnect both |
 
 `{name}` is `primary` or `backup`. Errors carry `{"detail": "...", "error": "ClassName"}`
-with `404` (unknown neighbor), `409` (session/connection problems), or `422`
-(bad input).
+with `404` (unknown neighbor), `409` (session/connection problems), `422`
+(bad input), or `500` (`SessionAllocationError` — reconnect/`reset` could not
+issue a fresh session id; the current session and drill data are unchanged).
+
+## Worked example: old vs. new announcements across a service restart
+
+With the volume kept, session ids survive a restart. Before the restart
+primary's session is `1`:
+
+```bash
+$ curl -s localhost:8000/neighbors/primary | jq .session_id
+1
+$ curl -s -X POST localhost:8000/neighbors/primary/advertise -d \
+    '{"session_id":1,"prefix":"203.0.113.0/24","next_hop":"192.0.2.1"}' \
+    -H 'content-type: application/json' -o /dev/null -w '%{http_code}\n'
+200
+$ docker compose restart bgp-drill
+```
+
+After the restart the service issues fresh ids (`2` here) — `1` is never
+re-issued, so late messages from the previous round are fenced off with
+`409` while the new session works normally:
+
+```bash
+$ curl -s localhost:8000/neighbors/primary | jq .session_id
+2
+$ curl -s -X POST localhost:8000/neighbors/primary/advertise -d \
+    '{"session_id":1,"prefix":"198.51.100.0/24","next_hop":"192.0.2.9"}' \
+    -H 'content-type: application/json' -w '\n%{http_code}\n'
+{"detail":"session 1 is not the current session (2) of neighbor 'primary'","error":"SessionMismatch"}
+409
+$ curl -s -X POST localhost:8000/neighbors/primary/end-of-rib \
+    -d '{"session_id":1}' -H 'content-type: application/json' -w '\n%{http_code}\n'
+{"detail":"session 1 is not the current session (2) of neighbor 'primary'","error":"SessionMismatch"}
+409
+$ curl -s -X POST localhost:8000/neighbors/primary/advertise -d \
+    '{"session_id":2,"prefix":"203.0.113.0/24","next_hop":"192.0.2.1"}' \
+    -H 'content-type: application/json' -o /dev/null -w '%{http_code}\n'
+200
+```
+
+`./demo-restart.sh` runs exactly this sequence (start, advertise, restart,
+old → 409, new → 200) and prints the state file from the volume:
+
+```json
+{"last_session_id": {"backup": 2, "primary": 2}, "version": 1}
+```
 
 ## Worked example: what changes during a primary restart
 
@@ -103,14 +174,26 @@ sequence, including the second-flap deadline check.
 
 `python3 -m pytest` — engine tests use a fake clock to assert exact expiry,
 tie-breaking, session fencing and non-extension; API tests exercise the HTTP
-surface and status codes.
+surface and status codes; session-store tests simulate restarts over a
+shared state file (monotonic ids, old-session fencing, corrupt-state and
+allocation-failure handling).
 
 ## Layout
 
 ```
 app/routing.py   routing table, stale/session semantics, lookup
+app/sessions.py  durable, monotonic session-id allocation (state file)
 app/main.py      FastAPI app and endpoints
-tests/           engine + HTTP tests
+tests/           engine + HTTP + session-store tests
 demo.sh          guided disconnect/reconnect walkthrough
+demo-restart.sh  restart the service, watch old sessions get 409
 Dockerfile, docker-compose.yml, requirements.txt
 ```
+
+## Caveats
+
+* The never-re-issue guarantee holds while the state file survives. Deleting
+  the volume (`docker compose down -v`) or restoring it from an older backup
+  resets the clock.
+* The state file is written by a single service instance (atomic
+  temp-file + rename); do not point two instances at the same file.

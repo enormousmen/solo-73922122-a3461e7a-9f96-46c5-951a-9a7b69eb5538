@@ -8,4 +8,12 @@ services:
     environment:
       # Bounded stale window for routes that were not re-advertised (default 5 s).
       STALE_SECONDS: "5"
+      # Durable session-id state. Keep this volume and a service restart or
+      # container rebuild never re-issues a session id a neighbor has used.
+      SESSION_STATE_FILE: /data/session-state.json
+    volumes:
+      - drill-state:/data
     restart: unless-stopped
+
+volumes:
+  drill-state:

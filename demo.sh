@@ -89,7 +89,7 @@ sleep 5.3
 lookup 198.51.100.10
 lookup 8.8.8.8
 note "  primary inventory:"
-dump_routes /routes/primary
+dump_routes '/routes?neighbor=primary'
 
 section "5. Primary reconnects; re-advertising replaces a stale route at once"
 api POST /neighbors/primary/reconnect | jq -c '{name,connected,session_id}'

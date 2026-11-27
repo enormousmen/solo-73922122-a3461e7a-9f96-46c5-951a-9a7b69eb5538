@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .venv/
+# Local session-id state file (default SESSION_STATE_FILE location)
+data/

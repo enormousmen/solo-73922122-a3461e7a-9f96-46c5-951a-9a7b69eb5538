@@ -1,0 +1,11 @@
+services:
+  bgp-drill:
+    build: .
+    image: bgp-restart-drill:local
+    container_name: bgp-drill
+    ports:
+      - "8000:8000"
+    environment:
+      # Bounded stale window for routes that were not re-advertised (default 5 s).
+      STALE_SECONDS: "5"
+    restart: unless-stopped
